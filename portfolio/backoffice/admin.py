@@ -18,6 +18,7 @@ from django.core.exceptions import PermissionDenied
 import mammoth
 
 from .job_import import ImportError as JobImportError, import_posting
+from .application_list import ApplicationChangeList
 from .models import Application, Document, InterviewQuestion, Visitor
 from .notifications import queue_notifications
 from .learnings import learnings, learning_progress
@@ -123,7 +124,7 @@ class PortfolioAdmin(admin.AdminSite):
         )
         can_add_questions = request.user.has_perm("backoffice.add_interviewquestion")
         upcoming = applications.filter(interview_at__gte=timezone.now()).exclude(
-            stage__in=Application.CLOSED).order_by("interview_at", "pk")[:3] if can_view_interviews else []
+            stage__in=Application.CLOSED).order_by("interview_at", "pk") if can_view_interviews else []
         return super().index(request, {
             "learning": learning_progress(request.user),
             "can_view_interviews": can_view_interviews,
@@ -256,6 +257,8 @@ class ApplicationForm(forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
+        if cleaned.get("stage") == Application.Stage.REJECTED and not cleaned.get("rejection_reason"):
+            self.add_error("rejection_reason", "Enter a reason for rejection.")
         for field, _ in Document.Kind.choices:
             upload = cleaned.get(field)
             if not upload:
@@ -279,6 +282,7 @@ class ApplicationForm(forms.ModelForm):
 class ApplicationAdmin(admin.ModelAdmin):
     form = ApplicationForm
     change_form_template = "admin/application_form.html"
+    change_list_template = "admin/application_change_list.html"
     actions = ("edit_selected_application",)
 
     class Media:
@@ -291,10 +295,11 @@ class ApplicationAdmin(admin.ModelAdmin):
     list_display_links = None
     list_filter = ("stage", "work_arrangement")
     search_fields = ("role", "company", "job_location", "posting_details")
-    ordering = ("-updated_at",)
     readonly_fields = ("saved_documents",)
     fieldsets = (
-        ("Application", {"fields": ("role", "company", "salary_offered", "stage", "posting_url", "posting_details", "notes")}),
+        ("Application", {"fields": (
+            "role", "company", "salary_offered", "stage", "rejection_reason", "posting_url", "posting_details", "notes",
+        )}),
         ("Location and work arrangement", {
             "fields": ("job_location", "work_arrangement", "office_days_per_week"),
         }),
@@ -324,6 +329,9 @@ class ApplicationAdmin(admin.ModelAdmin):
     def changelist_view(self, request, extra_context=None):
         return super().changelist_view(request, {"title": "Job applications", **(extra_context or {})})
 
+    def get_changelist(self, request, **kwargs):
+        return ApplicationChangeList
+
     def progress_context(self, obj):
         stages = [(value, label) for value, label in Application.Stage.choices
                   if value not in {Application.Stage.REJECTED, Application.Stage.WITHDRAWN}]
@@ -348,6 +356,15 @@ class ApplicationAdmin(admin.ModelAdmin):
 
     @admin.display(description="Stage", ordering="stage")
     def stage_badge(self, obj):
+        if obj.stage == Application.Stage.REJECTED:
+            tooltip_id = f"rejection-reason-{obj.pk}"
+            return format_html(
+                '<span class="rejection-tooltip">'
+                '<span class="application-stage" data-stage="{}" tabindex="0" aria-describedby="{}">{}</span>'
+                '<span class="rejection-tooltip-text" id="{}" role="tooltip" popover="manual">{}</span></span>',
+                obj.stage, tooltip_id, obj.get_stage_display(), tooltip_id,
+                obj.rejection_reason.strip() or "No reason provided.",
+            )
         return format_html(
             '<span class="application-stage" data-stage="{}">{}</span>',
             obj.stage, obj.get_stage_display(),
